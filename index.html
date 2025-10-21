@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <!-- A-Frame + MindAR -->
+    <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-aframe.prod.js"></script>
+
+    <!-- Il tuo script foto/video -->
+    <script src="./screenshot.js"></script>
+
+    <style>
+      html, body { margin:0; padding:0; height:100%; overflow:hidden; }
+      a-scene {
+        z-index: 10;
+        pointer-events: none; /* non blocca i tap sui pulsanti HTML */
+      }
+      #notification {
+        position: fixed;
+        width: auto;
+        max-width: 90%;
+        left: 50%;
+        bottom: 90px;
+        transform: translateX(-50%);
+        background-color: rgba(0, 0, 0, 0.75);
+        color: white;
+        padding: 10px 14px;
+        border-radius: 8px;
+        z-index: 5000;
+        display: none;
+        text-align: center;
+        font-family: system-ui, -apple-system, sans-serif;
+        font-size: 14px;
+      }
+      .button {
+        -webkit-tap-highlight-color: transparent;
+        -webkit-user-select: none;
+        -webkit-touch-callout: none;
+        outline: none;
+        position: fixed;
+        bottom: 16px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 70px;
+        height: 70px;
+        background-color: rgba(128, 128, 128, 0.5);
+        color: white;
+        border: none;
+        border-radius: 50%;
+        cursor: pointer;
+        z-index: 9999;
+        user-select: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 24px;
+        transition: background-color 0.2s ease;
+      }
+      .button:active { background-color: rgba(200, 200, 200, 0.7); }
+      .recording { border: 3px solid red; box-shadow: 0 0 10px red; }
+    </style>
+  </head>
+  <body>
+    <!-- Pulsante che puoi riusare in screenshot.js (scatto/rec) -->
+    <button id="action-button" class="button" aria-label="Action">●</button>
+    <div id="notification">Screenshot salvato!</div>
+
+    <script>
+      // --- Toast helper ---
+      function showNotification(msg) {
+        const n = document.getElementById('notification');
+        if (!n) return;
+        n.textContent = msg || 'OK';
+        n.style.display = 'block';
+        clearTimeout(n._t);
+        n._t = setTimeout(()=> n.style.display='none', 1600);
+      }
+
+      // --- Debug minimale stato motion ---
+      const dbg = document.createElement('div');
+      Object.assign(dbg.style, {
+        position:'fixed', left:'8px', bottom:'8px', padding:'6px 8px',
+        background:'rgba(0,0,0,.45)', color:'#fff', font:'12px/1.2 monospace',
+        borderRadius:'6px', zIndex:9999
+      });
+      dbg.textContent = 'motion: —';
+      document.addEventListener('DOMContentLoaded', ()=>document.body.appendChild(dbg));
+
+      // ===== Stabilizzazione morbida locale (non interferisce con MindAR) =====
+      AFRAME.registerComponent('ar-smoother', {
+        schema: { posLerp:{type:'number', default:0.22}, rotLerp:{type:'number', default:0.26} },
+        init() {
+          this.tPos = new THREE.Vector3();
+          this.tQuat = new THREE.Quaternion();
+          this.sPos = this.el.object3D.position.clone();
+          this.sQuat = this.el.object3D.quaternion.clone();
+        },
+        tick() {
+          const o = this.el.object3D;
+          this.tPos.copy(o.position);
+          this.tQuat.copy(o.quaternion);
+          this.sPos.lerp(this.tPos, this.data.posLerp);
+          this.sQuat.slerp(this.tQuat, this.data.rotLerp);
+          o.position.copy(this.sPos);
+          o.quaternion.copy(this.sQuat);
+        }
+      });
+
+      // ===== Permessi iOS e gestione sensori (devicemotion) =====
+      async function ensureMotionPermissionsAndAttach(attachFn) {
+        let granted = true;
+        // iOS 13+: richiesta esplicita
+        try {
+          if (typeof DeviceMotionEvent !== 'undefined' &&
+              typeof DeviceMotionEvent.requestPermission === 'function') {
+            const s1 = await DeviceMotionEvent.requestPermission();
+            granted = granted && (s1 === 'granted');
+          }
+        } catch(e){ granted = false; }
+
+        try {
+          if (typeof DeviceOrientationEvent !== 'undefined' &&
+              typeof DeviceOrientationEvent.requestPermission === 'function') {
+            const s2 = await DeviceOrientationEvent.requestPermission();
+            granted = granted && (s2 === 'granted');
+          }
+        } catch(e){ /* opzionale */ }
+
+        if (granted) {
+          attachFn();
+          showNotification('Motion attivato ✅ Muovi il telefono');
+        } else {
+          showNotification('Permesso negato ❌ Abilita Motion in Safari > Settings');
+        }
+      }
+
+      // ===== Reattività al movimento: applicata al WRAPPER (genitore del modello) =====
+      AFRAME.registerComponent('motion-reactor', {
+        schema: { accelThreshold:{type:'number', default:0.12}, maxTiltDeg:{type:'number', default:8} },
+        init() {
+          this.enabled = false;
+          this.handleMotion = this.handleMotion.bind(this);
+
+          // Trigger iOS: primo tap sul pulsante
+          const btn = document.getElementById('action-button');
+          if (btn) {
+            btn.addEventListener('click', () => {
+              if (this.enabled) return;
+              ensureMotionPermissionsAndAttach(() => {
+                window.addEventListener('devicemotion', this.handleMotion);
+                this.enabled = true;
+              });
+            });
+          }
+
+          // Android/Desktop: attiva subito
+          if (!/iPad|iPhone|iPod/.test(navigator.userAgent)) {
+            window.addEventListener('devicemotion', this.handleMotion);
+            this.enabled = true;
+          }
+        },
+        remove() {
+          if (this.enabled) window.removeEventListener('devicemotion', this.handleMotion);
+        },
+        handleMotion(e) {
+          const acc = e.accelerationIncludingGravity;
+          if (!acc) return;
+
+          const ax = acc.x || 0, ay = acc.y || 0, az = acc.z || 0;
+          const a = Math.sqrt(ax*ax + ay*ay + az*az);
+          dbg.textContent = `motion: ${a.toFixed(2)} | ax:${ax.toFixed(2)} ay:${ay.toFixed(2)}`;
+
+          if (a > this.data.accelThreshold) {
+            const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+            const tiltX = clamp(-ay * 1.5, -this.data.maxTiltDeg, this.data.maxTiltDeg);
+            const tiltY = clamp(ax * 1.5, -this.data.maxTiltDeg, this.data.maxTiltDeg);
+
+            // Applica tilt al WRAPPER (genitore del modello)
+            const rot = this.el.getAttribute('rotation') || {x:0,y:0,z:0};
+            this.el.setAttribute('rotation', {
+              x: rot.x + (tiltX - rot.x) * 0.12,
+              y: rot.y + (tiltY - rot.y) * 0.12,
+              z: rot.z
+            });
+          }
+        }
+      });
+    </script>
+
+    <!-- ===================== SCENA MINDAR ===================== -->
+    <a-scene
+      mindar-image="
+        imageTargetSrc: marker.mind;
+        stabilizationThreshold: 0;
+        filterMinCF: 0.0001;   /* conf. minima: 0.0001–0.01 */
+        filterBeta: 0.01;      /* forza filtro: 0.005–0.05 */
+        warmupTolerance: 5;
+        missTolerance: 5;
+        videoSettings: { facingMode: 'environment' }"
+      color-space="sRGB"
+      renderer="colorManagement: true; physicallyCorrectLights: true; antialias: true; precision: high"
+      vr-mode-ui="enabled: false"
+      device-orientation-permission-ui="enabled: true">
+
+      <a-assets>
+        <a-asset-item id="avatarModel" src="modello.glb"></a-asset-item>
+      </a-assets>
+
+      <!-- Luci morbide -->
+      <a-entity light="type: hemisphere; intensity: 0.85; color: #ffffff; groundColor: #777777"></a-entity>
+      <a-light type="directional" position="0 -5 0" intensity="0.6"></a-light>
+      <a-light type="ambient" intensity="0.25"></a-light>
+
+      <a-camera position="0 0 0" look-controls="enabled: false"></a-camera>
+
+      <!-- Target MindAR (se hai un solo target nel .mind va bene targetIndex:0) -->
+      <a-entity mindar-image-target="targetIndex: 0">
+        <!-- WRAPPER: riceve il tilt dai sensori -->
+        <a-entity id="model-wrapper" motion-reactor="accelThreshold: 0.12; maxTiltDeg: 8">
+          <!-- MODELLO: riceve lo smoothing locale -->
+          <a-gltf-model
+            id="tracked-model"
+            src="#avatarModel"
+            position="0 0.35 0.05"
+            scale="0.012 0.012 0.012"
+            rotation="0 180 0"
+            ar-smoother>
+          </a-gltf-model>
+        </a-entity>
+      </a-entity>
+
+    </a-scene>
+  </body>
+</html>
